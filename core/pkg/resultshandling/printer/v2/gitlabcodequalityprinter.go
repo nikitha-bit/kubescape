@@ -1,11 +1,13 @@
 package printer
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -146,7 +148,7 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 	}
 
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
-	generated := map[string]int{}
+	ordinals := generateNameOrdinals(opaSessionObj)
 	for _, resource := range groupByManifest(failed) {
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
 
@@ -169,14 +171,8 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
 			}
 			issue := toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID))
-			if isGenerateNameOnly(res) {
-				// Two of these with one prefix are two resources, and GitLab
-				// shows one finding per fingerprint. The first keeps its own,
-				// so adding another doesn't change it.
-				first := issue.Fingerprint
-				if generated[first]++; generated[first] > 1 {
-					issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", first, generated[first]), resource.relPath)
-				}
+			if n := ordinals[resource.resourceID]; n > 1 {
+				issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", issue.Fingerprint, n), resource.relPath)
 			}
 			issues = append(issues, issue)
 		}
@@ -235,7 +231,8 @@ func codeQualityFingerprint(controlID string, resource workloadinterface.IMetada
 		// its prefix stands in: without it, every such resource of a kind in a
 		// namespace and file shares one fingerprint, and GitLab shows one
 		// finding for all of them. A real name cannot contain "*". Two with
-		// the same prefix get the same one here; collectIssues tells them apart.
+		// the same prefix get the same one here; generateNameOrdinals tells
+		// them apart.
 		name := resource.GetName()
 		if isGenerateNameOnly(resource) {
 			name = generateNameOf(resource) + "*"
@@ -247,6 +244,36 @@ func codeQualityFingerprint(controlID string, resource workloadinterface.IMetada
 		}
 	}
 	return gitLabVulnerabilityID(controlID, identity, filePath)
+}
+
+// generateNameOrdinals numbers the resources that codeQualityFingerprint can't
+// tell apart because they only have the same generateName, by resource ID and
+// from 1. They are different resources, and GitLab shows one finding per
+// fingerprint. The numbers follow the order in the file and include resources
+// that passed, so fixing one, or adding one at the end, doesn't change the
+// fingerprints of the others.
+func generateNameOrdinals(opaSessionObj *cautils.OPASessionObj) map[string]int {
+	siblings := map[string][]string{}
+	for id, resource := range opaSessionObj.GetCatalog().All() {
+		if isGenerateNameOnly(resource) {
+			relPath := filepath.ToSlash(reportedSource(opaSessionObj, id).RelativePath)
+			identity := codeQualityFingerprint("", resource, id, relPath)
+			siblings[identity] = append(siblings[identity], id)
+		}
+	}
+
+	ordinals := map[string]int{}
+	for _, ids := range siblings {
+		slices.SortFunc(ids, func(a, b string) int {
+			indexA, _ := getDocIndex(opaSessionObj, a)
+			indexB, _ := getDocIndex(opaSessionObj, b)
+			return cmp.Or(cmp.Compare(indexA, indexB), strings.Compare(a, b))
+		})
+		for i, id := range ids {
+			ordinals[id] = i + 1
+		}
+	}
+	return ordinals
 }
 
 // apiGroup returns the group of an apiVersion: "apps" for apps/v1, and "" for the

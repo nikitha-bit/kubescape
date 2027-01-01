@@ -169,6 +169,33 @@ func TestCodeQualityFingerprintsOfGenerateNameJobsAreUnique(t *testing.T) {
 	assert.Subset(t, fingerprints("migrate-", "seed-", "migrate-", "migrate-"), twice)
 }
 
+// A Job with the same generateName as others in its file keeps its fingerprint
+// when one of them is fixed, or when another is added at the end.
+func TestCodeQualityFingerprintOfAGenerateNameJobIgnoresItsSiblings(t *testing.T) {
+	// byLine is the fingerprint of each reported Job by the line it is on.
+	byLine := func(manifest string) map[int]string {
+		session := scanJobs(t, t.TempDir(), map[string]string{"jobs.yaml": manifest}, nil)
+		got := map[int]string{}
+		for _, issue := range (&GitLabCodeQualityPrinter{}).collectIssues(context.Background(), session) {
+			got[issue.Location.Lines.Begin] = issue.Fingerprint
+		}
+		require.Len(t, got, strings.Count(manifest, "privileged: true"))
+		return got
+	}
+
+	// More than ten, so that the documents' indices don't sort as text.
+	documents := slices.Repeat([]string{jobDocuments("migrate-")}, 12)
+	all := byLine(strings.Join(documents, "---\n"))
+	for i := range documents {
+		fixed := slices.Clone(documents)
+		fixed[i] = strings.Replace(fixed[i], "privileged: true", "privileged: false", 1)
+		assert.Subset(t, all, byLine(strings.Join(fixed, "---\n")), "document %d is fixed", i)
+	}
+	for n := 1; n < len(documents); n++ {
+		assert.Subset(t, all, byLine(strings.Join(documents[:n], "---\n")), "only the first %d", n)
+	}
+}
+
 // A baseline must not cover a Job that was not there when it was written.
 // Nothing in an exception tells two nameless Jobs apart: a document's index
 // changes when another is inserted, and a Helm template can give several of
