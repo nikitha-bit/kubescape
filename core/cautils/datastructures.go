@@ -246,6 +246,10 @@ type OPASessionObj struct {
 	// reference-backed, and only that container's env var may be
 	// anonymized.
 	EnvVarSecretRefs map[string]map[string]map[string]struct{}
+
+	// KustomizePositions maps the ID of each resource that a namePrefix or
+	// nameSuffix may have renamed to its position in the file it came from.
+	KustomizePositions map[string]KustomizePosition `json:"-"`
 }
 
 func NewOPASessionObj(ctx context.Context, frameworks []reporthandling.Framework, k8sResources K8SResources, scanInfo *ScanInfo, policyIdentifiers []PolicyIdentifier) *OPASessionObj {

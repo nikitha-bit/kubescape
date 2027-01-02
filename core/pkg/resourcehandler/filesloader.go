@@ -104,7 +104,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithChartAccounting(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, &inputStandaloneCharts, &inputKustomizeOwnedCharts, digests, scanInfo.WorkspaceDir)
+				input.kustomizePositions = map[string]cautils.KustomizePosition{}
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithChartAccounting(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, &inputStandaloneCharts, &inputKustomizeOwnedCharts, digests, input.kustomizePositions, scanInfo.WorkspaceDir)
 				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				if input.cloneRoot != "" {
 					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
@@ -175,6 +176,13 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
 			}
 			maps.Copy(sessionObj.TerraformSourceLocations, input.terraformLocations)
+		}
+
+		if len(input.kustomizePositions) > 0 {
+			if sessionObj.KustomizePositions == nil {
+				sessionObj.KustomizePositions = map[string]cautils.KustomizePosition{}
+			}
+			maps.Copy(sessionObj.KustomizePositions, input.kustomizePositions)
 		}
 
 		// map all resources: map["/apiVersion/version/kind"][]<k8s workloads>
@@ -349,6 +357,7 @@ type loadedInput struct {
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
+	kustomizePositions map[string]cautils.KustomizePosition
 }
 
 // anchorInputs keeps the resources of a scan with several roots apart.
@@ -1175,7 +1184,7 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 }
 
 func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	return getResourcesFromInputWithChartAccounting(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, nil, digests, workspaceOpt...)
+	return getResourcesFromInputWithChartAccounting(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, nil, digests, nil, workspaceOpt...)
 }
 
 // dropScannedManifests leaves out the Terraform workloads that are the object of
@@ -1266,7 +1275,7 @@ func comparableValue(value any) any {
 // is set to true if a Helm chart was rendered. When standaloneCharts or
 // kustomizeOwnedCharts are not nil, they record the chart directories rendered
 // by standalone Helm vs. owned by Kustomize.
-func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, kustomizePositions map[string]cautils.KustomizePosition, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -1568,6 +1577,9 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 		return lastCommit
 	}
 
+	if kustomizePositions != nil {
+		maps.Copy(kustomizePositions, kustomizeResult.Positions)
+	}
 	// update workloads and workloadIDToSource with workloads from Kustomize directories
 	for source, ws := range kustomizeResult.SourceToWorkloads {
 		workloads = append(workloads, ws...)

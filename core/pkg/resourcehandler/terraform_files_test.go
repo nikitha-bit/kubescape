@@ -51,7 +51,7 @@ func TestTerraformObjectOfAScannedManifest(t *testing.T) {
 			}
 
 			load := func(input string) (int, map[string]int) {
-				_, sources, workloads, skips, err := getResourcesFromInputWithChartAccounting(context.Background(), input, cautils.HelmValueOptions{}, nil, 0, map[string]cautils.SourceLocation{}, nil, nil, nil, make(cautils.ManifestDigests))
+				_, sources, workloads, skips, err := getResourcesFromInputWithChartAccounting(context.Background(), input, cautils.HelmValueOptions{}, nil, 0, map[string]cautils.SourceLocation{}, nil, nil, nil, make(cautils.ManifestDigests), nil)
 				require.NoError(t, err)
 				assert.Empty(t, skips)
 				files := map[string]int{}
@@ -89,7 +89,7 @@ func TestTerraformObjectOfAScannedManifest_OtherFileReadsIt(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 			}
 
-			_, sources, workloads, skips, err := getResourcesFromInputWithChartAccounting(context.Background(), dir, cautils.HelmValueOptions{}, nil, 0, map[string]cautils.SourceLocation{}, nil, nil, nil, make(cautils.ManifestDigests))
+			_, sources, workloads, skips, err := getResourcesFromInputWithChartAccounting(context.Background(), dir, cautils.HelmValueOptions{}, nil, 0, map[string]cautils.SourceLocation{}, nil, nil, nil, make(cautils.ManifestDigests), nil)
 			require.NoError(t, err)
 			assert.Empty(t, skips)
 			assert.Len(t, workloads, 1)

@@ -187,6 +187,9 @@ type KustomizeDirectory struct {
 	// origins maps the ID of each rendered workload to the local file it came
 	// from, as far as Kustomize could tell. It is filled by GetWorkloads.
 	origins map[string]string
+	// positions maps the ID of each workload that may have been renamed to its
+	// position in that file.
+	positions map[string]KustomizePosition
 }
 
 type kustomizeDependencyObserverKey struct{}
@@ -1305,14 +1308,16 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	// what the first saw or what the second saw. Changes that undo each other
 	// between the two inspections are not caught.
 	var originFiles []string
+	var positions []KustomizePosition
 	if e == nil || OnlySkippedEntries(e) {
-		originFiles = originFilesFor(newKustomizer, kustomizeDirectoryPath, plan, wls, kd.allowRemote)
+		originFiles, positions = originsFor(newKustomizer, kustomizeDirectoryPath, plan, wls, kd.allowRemote)
 		if originFiles != nil && !plan.sameAs(originModeFor(kustomizeDirectoryPath)) {
-			originFiles = nil
+			originFiles, positions = nil, nil
 		}
 	}
 
 	kd.origins = map[string]string{}
+	kd.positions = map[string]KustomizePosition{}
 	if len(wls) != 0 {
 		workloads[kustomizeDirectoryPath] = []workloadinterface.IMetadata{}
 		for i := range wls {
@@ -1322,6 +1327,9 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 			lw.SetPath(kustomizeDirectoryPath)
 			if originFiles != nil && originFiles[i] != "" {
 				kd.origins[lw.GetID()] = originFiles[i]
+			}
+			if positions != nil {
+				kd.positions[lw.GetID()] = positions[i]
 			}
 			workloads[kustomizeDirectoryPath] = append(workloads[kustomizeDirectoryPath], lw)
 		}

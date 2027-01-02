@@ -990,18 +990,19 @@ func mergeMaps(base, override map[string]any) map[string]any {
 // If the contents at given path is a Kustomize Directory, LoadResourcesFromKustomizeDirectory will
 // generate yaml files using "Kustomize" & renders a map of workloads from those yaml files
 func LoadResourcesFromKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, error) {
-	workloads, directoryName, _, _, err := loadKustomizeDirectory(ctx, basePath)
+	workloads, directoryName, _, _, _, err := loadKustomizeDirectory(ctx, basePath)
 	return workloads, directoryName, err
 }
 
 // loadKustomizeDirectory is LoadResourcesFromKustomizeDirectory that also
 // returns, keyed by workload ID, the local file each rendered workload came from
-// where Kustomize could tell, and the entries that were left out.
-func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, map[string]string, []SkippedManifest, error) {
+// where Kustomize could tell, the position there of one it may have renamed, and
+// the entries that were left out.
+func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, map[string]string, map[string]KustomizePosition, []SkippedManifest, error) {
 	isKustomizeDirectory := isKustomizeDirectory(basePath)
 	isKustomizeFile := IsKustomizeFile(basePath)
 	if ok := isKustomizeDirectory || isKustomizeFile; !ok {
-		return nil, "", nil, nil, nil
+		return nil, "", nil, nil, nil, nil
 	}
 
 	sourceToWorkloads := map[string][]workloadinterface.IMetadata{}
@@ -1031,11 +1032,11 @@ func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]
 		}
 		err := fmt.Errorf("failed to render Kustomize resources from %q: %w", newBasePath, cause)
 		logger.L().Ctx(ctx).Error("Rendering yaml from Kustomize failed", helpers.Error(err))
-		return nil, kustomizeDirectoryName, nil, nil, err
+		return nil, kustomizeDirectoryName, nil, nil, nil, err
 	}
 
 	maps.Copy(sourceToWorkloads, wls)
-	return sourceToWorkloads, kustomizeDirectoryName, kustomizeDirectory.OriginFiles(), skips, nil
+	return sourceToWorkloads, kustomizeDirectoryName, kustomizeDirectory.OriginFiles(), kustomizeDirectory.positions, skips, nil
 }
 
 // KustomizeRenderResult records the successful Kustomize renders and the input
@@ -1047,7 +1048,10 @@ type KustomizeRenderResult struct {
 	// it from, for the workloads where that is known. A workload that is not
 	// listed, such as one from a remote base, is attributed to its Kustomize
 	// directory.
-	OriginFiles               map[string]string
+	OriginFiles map[string]string
+	// Positions maps the ID of a workload that a namePrefix or nameSuffix may
+	// have renamed to its position in that file.
+	Positions                 map[string]KustomizePosition
 	OwnedSourcePaths          []string
 	OwnedHelmChartDirectories []string
 	OwnedHelmCRDDirectories   []string
@@ -1202,7 +1206,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 		logger.L().Ctx(ctx).Warning("Skipping path while discovering Kustomize configurations", helpers.Error(err))
 	}
 
-	result := KustomizeRenderResult{SourceToWorkloads: map[string][]workloadinterface.IMetadata{}, OriginFiles: map[string]string{}}
+	result := KustomizeRenderResult{SourceToWorkloads: map[string][]workloadinterface.IMetadata{}, OriginFiles: map[string]string{}, Positions: map[string]KustomizePosition{}}
 	seenOwnedSourcePaths := map[string]struct{}{}
 	seenRenderedContexts := map[kustomizationContext]struct{}{}
 	seenOwnedCharts := map[string]struct{}{}
@@ -1270,7 +1274,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 			}
 		}
 
-		workloads, _, originFiles, entrySkips, err := loadKustomizeDirectory(ctx, input)
+		workloads, _, originFiles, positions, entrySkips, err := loadKustomizeDirectory(ctx, input)
 		if err != nil {
 			if explicitKustomizeInput {
 				return KustomizeRenderResult{}, err
@@ -1331,6 +1335,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 
 		maps.Copy(result.SourceToWorkloads, workloads)
 		maps.Copy(result.OriginFiles, originFiles)
+		maps.Copy(result.Positions, positions)
 		skippedEntries = append(skippedEntries, entrySkips...)
 		appendUniquePaths(&result.OwnedSourcePaths, seenOwnedSourcePaths, ownership.SourcePaths...)
 		for _, context := range ownership.renderedContexts {

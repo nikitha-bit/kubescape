@@ -267,8 +267,14 @@ func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationr
 	}
 
 	// The resource may be an item of a List in that file rather than a
-	// document of its own.
-	workload, ok := resolver.FindWorkload(resource.GetApiVersion(), resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	// document of its own. If a namePrefix or nameSuffix may have renamed it,
+	// its name can be that of another resource in the file, so only its
+	// position tells where it is.
+	position, renamed := opaSessionObj.KustomizePositions[resourceID]
+	workload, ok := position.WorkloadDocument, position.Known()
+	if !renamed {
+		workload, ok = resolver.FindWorkload(resource.GetApiVersion(), resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	}
 	if !ok {
 		return nil
 	}
@@ -276,6 +282,13 @@ func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationr
 	rawObj, err := resolver.RawWorkload(workload)
 	if err != nil || rawObj == nil {
 		return nil
+	}
+	if renamed {
+		// The file may have changed since it was rendered.
+		raw := workloadinterface.NewWorkloadObj(rawObj)
+		if raw.GetKind() != position.Kind || raw.GetName() != position.Name {
+			return nil
+		}
 	}
 	// The scan writes containers back into the object as []corev1.Container
 	// (opaprocessor.removePodData), which getPathValue cannot walk, so no

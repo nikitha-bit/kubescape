@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/kustomize/api/provider"
 	"sigs.k8s.io/kustomize/api/resmap"
 	"sigs.k8s.io/kustomize/api/types"
-	"sigs.k8s.io/kustomize/kyaml/filesys"
 	kyaml "sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
@@ -73,6 +72,10 @@ type originPlan struct {
 	// sources maps each path an origin annotation can name to the file
 	// Kustomize reads there (see originWalk.sources).
 	sources map[string]string
+	// renamed are the resource files whose resources need a position, because a
+	// kustomization in the graph has a namePrefix or nameSuffix. It is nil when
+	// none has.
+	renamed map[string]struct{}
 }
 
 type inspectKey struct {
@@ -99,6 +102,38 @@ type originWalk struct {
 	// the link, climbs out of its target. A name that two different files share
 	// maps to "", since it does not say which one a resource came from.
 	sources map[string]string
+	// resourceFiles and patchFiles are the files read as each, with links
+	// resolved.
+	resourceFiles, patchFiles map[string]struct{}
+	// renames is set when a kustomization has a namePrefix or nameSuffix.
+	renames bool
+}
+
+// renamedFiles returns originPlan.renamed. A file that is also a patch is left
+// out: its marks would end up on the resources it patches.
+func (w *originWalk) renamedFiles() map[string]struct{} {
+	if !w.renames {
+		return nil
+	}
+	files := maps.Clone(w.resourceFiles)
+	maps.DeleteFunc(files, func(file string, _ struct{}) bool {
+		_, patch := w.patchFiles[file]
+		return patch
+	})
+	return files
+}
+
+func (w *originWalk) recordPatch(dir string, patch types.Patch) {
+	if patch.Path == "" {
+		return
+	}
+	path := patch.Path
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	if canonical, err := filepath.EvalSymlinks(path); err == nil {
+		w.patchFiles[canonical] = struct{}{}
+	}
 }
 
 func (w *originWalk) recordSource(lexical, read string) {
@@ -138,9 +173,9 @@ func originModeFor(directory string) originPlan {
 	slices.Sort(walk.allowedDirs)
 	allowedRoots := slices.Compact(walk.allowedDirs)
 	if ownOrigins {
-		return originPlan{mode: originOwn, allowedRoots: allowedRoots, sources: walk.sources}
+		return originPlan{mode: originOwn, allowedRoots: allowedRoots, sources: walk.sources, renamed: walk.renamedFiles()}
 	}
-	return originPlan{mode: originWrapper, preserved: preserved, allowedRoots: allowedRoots, sources: walk.sources}
+	return originPlan{mode: originWrapper, preserved: preserved, allowedRoots: allowedRoots, sources: walk.sources, renamed: walk.renamedFiles()}
 }
 
 // sameAs reports whether two inspections reached the same plan.
@@ -148,7 +183,9 @@ func (p originPlan) sameAs(other originPlan) bool {
 	return p.mode == other.mode &&
 		slices.Equal(p.preserved, other.preserved) &&
 		slices.Equal(p.allowedRoots, other.allowedRoots) &&
-		maps.Equal(p.sources, other.sources)
+		maps.Equal(p.sources, other.sources) &&
+		(p.renamed == nil) == (other.renamed == nil) &&
+		maps.Equal(p.renamed, other.renamed)
 }
 
 func inspectKustomizationGraph(directory string) (safe bool, preserved []string, ownOrigins bool, walk *originWalk) {
@@ -166,6 +203,9 @@ func inspectKustomizationGraph(directory string) (safe bool, preserved []string,
 		visiting:    map[inspectKey]struct{}{},
 		allowedDirs: []string{filepath.Clean(directory)},
 		sources:     map[string]string{},
+
+		resourceFiles: map[string]struct{}{},
+		patchFiles:    map[string]struct{}{},
 	}
 	safe, preserved, ownOrigins = walk.inspectKustomizationNode(absFile, filepath.Dir(absFile), true)
 	if !safe {
@@ -212,6 +252,7 @@ func (w *originWalk) inspectKustomizationNode(file, lexicalDir string, isRoot bo
 		return false, nil, false
 	}
 	k.FixKustomization()
+	w.renames = w.renames || k.NamePrefix != "" || k.NameSuffix != ""
 
 	var preserved []string
 	var ownOrigins bool
@@ -269,16 +310,19 @@ func (w *originWalk) inspectKustomizationNode(file, lexicalDir string, isRoot bo
 	}
 
 	for _, patch := range k.Patches {
+		w.recordPatch(dir, patch)
 		if !isPatchProvablySafe(dir, patch) {
 			return false, nil, false
 		}
 	}
 	for _, patch := range k.PatchesJson6902 { //nolint:staticcheck
+		w.recordPatch(dir, patch)
 		if !isPatchProvablySafe(dir, patch) {
 			return false, nil, false
 		}
 	}
 	for _, patch := range k.PatchesStrategicMerge { //nolint:staticcheck
+		w.recordPatch(dir, strategicMergeEntry(string(patch)))
 		if !isPatchProvablySafe(dir, strategicMergeEntry(string(patch))) {
 			return false, nil, false
 		}
@@ -341,6 +385,7 @@ func (w *originWalk) inspectKustomizationNode(file, lexicalDir string, isRoot bo
 				return false, nil, false
 			}
 			w.recordSource(filepath.Join(lexicalDir, ref), refCanonical)
+			w.resourceFiles[refCanonical] = struct{}{}
 		} else {
 			return false, nil, false
 		}
@@ -607,6 +652,12 @@ var originRenderer = renderWithOrigins
 // Windows, a different drive), and the caller then does the plain build as
 // before. A failure here must never make a scan worse than it was.
 func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string, preserved []string, allowRemote bool) ([]byte, string, bool) {
+	return renderWrapped(newKustomizer, directory, preserved, allowRemote, nil)
+}
+
+// renderWrapped is renderWithOrigins that also marks the position of each
+// resource when marks is not nil.
+func renderWrapped(newKustomizer func() *krusty.Kustomizer, directory string, preserved []string, allowRemote bool, marks *positionFileSystem) ([]byte, string, bool) {
 	wrapperDir, err := os.MkdirTemp("", "kubescape-kustomize-origin-")
 	if err != nil {
 		return nil, "", false
@@ -644,16 +695,25 @@ func renderWithOrigins(newKustomizer func() *krusty.Kustomizer, directory string
 		return nil, "", false
 	}
 
-	fSys := &kustomizeHelmFileSystem{FileSystem: &boundedOnDiskFileSystem{FileSystem: filesys.MakeFsOnDisk()}, allowRemote: allowRemote}
-	resMap, err := newKustomizer().Run(fSys, wrapperDir)
-	if err != nil || fSys.recordedValidationErr() != nil {
-		return nil, "", false
-	}
-	yml, err := resMap.AsYaml()
-	if err != nil {
+	yml, ok := renderMarked(newKustomizer, wrapperDir, allowRemote, marks)
+	if !ok {
 		return nil, "", false
 	}
 	return yml, wrapperDir, true
+}
+
+// originsFor is originFilesFor that also returns, for a kustomization that
+// renames resources, their positions in those files. The positions are nil when
+// nothing is renamed, and unknown when the marked build can't be trusted; the
+// files then come from an unmarked one.
+func originsFor(newKustomizer func() *krusty.Kustomizer, directory string, plan originPlan, plain []workloadinterface.IMetadata, allowRemote bool) ([]string, []KustomizePosition) {
+	if plan.mode == originUnavailable || plan.renamed == nil {
+		return originFilesFor(newKustomizer, directory, plan, plain, allowRemote), nil
+	}
+	if files, positions, ok := markedOrigins(newKustomizer, directory, plan, plain, allowRemote); ok {
+		return files, positions
+	}
+	return originFilesFor(newKustomizer, directory, plan, plain, allowRemote), slices.Repeat([]KustomizePosition{unknownKustomizePosition}, len(plain))
 }
 
 // originFilesFor returns, for each of the plain build's resources in order, the
