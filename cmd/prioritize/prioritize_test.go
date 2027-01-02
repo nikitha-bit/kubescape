@@ -32,17 +32,24 @@ const sampleAnswer = `{
   "warnings": ["Services could not all be listed"]
 }`
 
+// lastRankedEvery says whether the last runCommand asked for every finding.
+var lastRankedEvery bool
+
 func runCommand(t *testing.T, answer string, rankErr error, args ...string) (stdout, stderr string, got map[string]any, err error) {
 	t.Helper()
-	original := ranker
-	t.Cleanup(func() { ranker = original })
-	ranker = func(_ context.Context, a map[string]any) ([]byte, error) {
-		got = a
-		if rankErr != nil {
-			return nil, rankErr
+	original, originalEvery := ranker, everyFindingRanker
+	t.Cleanup(func() { ranker, everyFindingRanker = original, originalEvery })
+	fake := func(every bool) func(context.Context, map[string]any) ([]byte, error) {
+		return func(_ context.Context, a map[string]any) ([]byte, error) {
+			got, lastRankedEvery = a, every
+			if rankErr != nil {
+				return nil, rankErr
+			}
+			return []byte(answer), nil
 		}
-		return []byte(answer), nil
 	}
+	// Both are replaced, so no test reads a cluster.
+	ranker, everyFindingRanker = fake(false), fake(true)
 	cmd := GetPrioritizeCmd()
 	var out, errOut bytes.Buffer
 	cmd.SetOut(&out)
@@ -343,7 +350,7 @@ func TestOutputSymlinkDepthBoundary(t *testing.T) {
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
 	stdout, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "yaml")
-	require.ErrorContains(t, err, `unsupported format "yaml"`)
+	require.ErrorContains(t, err, `unsupported format "yaml": use table, json or sarif`)
 	require.Contains(t, stdout, "Usage:")
 	require.Nil(t, got, "the cluster is not read for a bad flag")
 }
@@ -570,4 +577,35 @@ func TestEmptyRankingWithControls(t *testing.T) {
 	stdout, _, _, err := runCommand(t, `{"scope":{"namespace":"shop","include_controls":true},"items":[]}`, nil, "--include-controls")
 	require.NoError(t, err)
 	require.Equal(t, "No workloads in namespace shop match the ranking filters.\n", stdout)
+}
+
+func TestFailOnScoreIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		answer    string
+		threshold string
+		want      string
+	}{
+		{"empty", `{"incomplete":true,"items":[]}`, "100", "inconclusive"},
+		{"below", `{"incomplete":true,"items":[{"score":90}]}`, "100", "inconclusive"},
+		{"threshold reached", `{"incomplete":true,"items":[{"score":100}]}`, "100", "score 100 or more"},
+		{"disabled", `{"incomplete":true,"items":[]}`, "0", ""},
+		{"unrelated warning", `{"warnings":["Services could not all be listed"],"items":[]}`, "100", ""},
+		{"complete", answerWithScores(1, 90), "100", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ranking.json")
+			_, _, _, err := runCommand(t, tc.answer, nil, "--fail-on-score", tc.threshold, "--format", "json", "--output", path)
+			report, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			require.JSONEq(t, tc.answer, string(report))
+			t.Logf("exit=%d report saved=true error=%v", shared.ExitCode(err), err)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+			require.Equal(t, 1, shared.ExitCode(err))
+		})
+	}
 }

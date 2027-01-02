@@ -1016,6 +1016,28 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_ShellCommentWordBoundaries(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"hash after an escaped space", "mysql $(echo a\\ #) -p" + fake + " app", "mysql $(echo a\\ #) -pXXXXXX app"},
+		{"hash after a backtick substitution", "mysql $(echo `:`#) -p" + fake + " app", "mysql $(echo `:`#) -pXXXXXX app"},
+		{"hash after a word character", "mysql $(echo :#) -p" + fake + " app", "mysql $(echo :#) -pXXXXXX app"},
+		{"hash after a parameter expansion space", "mysql -h $(echo ${h%% #*}) -p" + fake + " app", "mysql -h $(echo ${h%% #*}) -pXXXXXX app"},
+		{"hash after a parameter expansion default", "mysql $(echo ${v:- #}) -p" + fake + " app", "mysql $(echo ${v:- #}) -pXXXXXX app"},
+		{"hash in a nested substitution comment", "mysql $(echo ${v:-$(echo # don't\n:)}) -p" + fake + " app", "mysql $(echo ${v:-$(echo # don't\n:)}) -pXXXXXX app"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+
+			argv := []string{"sh", "-c", tc.in}
+			redactCommandLine(argv)
+			assert.Equal(t, []string{"sh", "-c", tc.want}, argv)
+		})
+	}
+}
+
 func TestRedactArg_InlineJSON(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -1493,6 +1515,22 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		// The quoted or substituted } does not end the ${.
 		{"process substitutions after a single quoted brace", "echo ${x#'}'((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a double quoted brace", `echo ${x#"}"((}; ` + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"arithmetic after a single quoted literal", "echo '${x(}'; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic after a single quote in double quotes", `echo "it's"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic after an apostrophe in a substitution", `echo "$(echo "it's")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution", `echo "$(echo "it's")"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an escaped dollar", `echo "\$(it's)"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after a backtick comment on the same line", "echo \"`# comment`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after a backtick comment on the same line", "echo \"`# comment`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a substitution comment", "echo $(# don't\n:); " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution comment", "echo $(# don't\n:); echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		// The (( groups a regex or a pattern here.
@@ -1651,6 +1689,19 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 
 		escaped := "`echo $(printf '%s' '\\`')`"
 		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("recursive password masking is preserved", func(t *testing.T) {
+		prefix := "echo \"\\$(it's)\"; echo \"`echo \"it's\"`\"; "
+		script := wrap(prefix+"mysql -p"+fake+" app", 3)
+		got := redactArg(script)
+		assert.NotContains(t, got, fake)
+		assert.Contains(t, got, "mysql -pXXXXXX app")
+
+		argv := []string{"bash", "-c", script}
+		redactCommandLine(argv)
+		assert.NotContains(t, argv[2], fake)
+		assert.Contains(t, argv[2], "mysql -pXXXXXX app")
 	})
 
 	t.Run("long assignment chain is bounded", func(t *testing.T) {
@@ -2615,6 +2666,60 @@ func TestRedactArg_UserPasswordPairs(t *testing.T) {
 			assert.Equal(t, tc.want, redactArg(tc.in))
 		})
 	}
+}
+
+func TestRedactArg_RegistryAndEtcdUserPassword(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"etcdctl --endpoints=http://etcd:2379 --user root:" + fake + " get / --prefix", "etcdctl --endpoints=http://etcd:2379 --user root:XXXXXX get / --prefix"},
+		{"ETCDCTL_API=3 /usr/local/bin/etcdctl --user=root:" + fake + " get /", "ETCDCTL_API=3 /usr/local/bin/etcdctl --user=root:XXXXXX get /"},
+		{"etcdctl --user 'root:a b:" + fake + "' get /", "etcdctl --user 'root:XXXXXX' get /"},
+		{"skopeo inspect --creds ci:" + fake + " docker://a.example.com/app", "skopeo inspect --creds ci:XXXXXX docker://a.example.com/app"},
+		{"skopeo copy --src-creds ci:" + fake + " --dest-creds=ci:" + fake + " docker://a/app docker://b/app", "skopeo copy --src-creds ci:XXXXXX --dest-creds=ci:XXXXXX docker://a/app docker://b/app"},
+		{"skopeo sync --screds=ci:" + fake + " --dcreds ci:" + fake + " a b", "skopeo sync --screds=ci:XXXXXX --dcreds ci:XXXXXX a b"},
+		{"sudo podman pull --creds ci:" + fake + " a.example.com/app", "sudo podman pull --creds ci:XXXXXX a.example.com/app"},
+		{"buildah push --creds=ci:" + fake + " app a.example.com/app", "buildah push --creds=ci:XXXXXX app a.example.com/app"},
+		// No password in the value, or another command's flag.
+		{"etcdctl --user root get /", "etcdctl --user root get /"},
+		{"skopeo inspect --creds ci docker://a.example.com/app", "skopeo inspect --creds ci docker://a.example.com/app"},
+		{"skopeo copy --src-no-creds docker://a/app docker://b/app", "skopeo copy --src-no-creds docker://a/app docker://b/app"},
+		{"etcdctl get / && docker run --user 1000:1000 nginx", "etcdctl get / && docker run --user 1000:1000 nginx"},
+		{"podman run --user 1000:1000 nginx", "podman run --user 1000:1000 nginx"},
+		// etcdctl names the container, so --user before the image is podman's.
+		{"podman run --name etcdctl --user 1000:1000 nginx", "podman run --name etcdctl --user 1000:1000 nginx"},
+		{"podman run --name etcdctl --user 1000:1000 etcd:v3 --user root:" + fake + " get /", "podman run --name etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX get /"},
+		{"podman run --entrypoint etcdctl etcd:v3 --user root:" + fake + " get /", "podman run --entrypoint etcdctl etcd:v3 --user root:XXXXXX get /"},
+		{"docker run --name etcdctl --log-driver json-file --user 1000:1000 nginx", "docker run --name etcdctl --log-driver json-file --user 1000:1000 nginx"},
+		{"docker run --name etcdctl --log-driver json-file etcd:v3 --user root:" + fake + " get /", "docker run --name etcdctl --log-driver json-file etcd:v3 --user root:XXXXXX get /"},
+		{"podman run --name etcdctl --uidmap 0:100000:65536 --retry 3 --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --name etcdctl --uidmap 0:100000:65536 --retry 3 --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"docker run --entrypoint=curl img:1 -sSu ci:" + fake, "docker run --entrypoint=curl img:1 -sSu ci:XXXXXX"},
+		{"docker run --entrypoint=lftp -e A=b img:1 -e 'open -u ci," + fake + " host'", "docker run --entrypoint=lftp -e A=b img:1 -e 'open -u ci,XXXXXX host'"},
+		{"docker run --entrypoint=docker docker:cli run --entrypoint=curl -u 1000:1000 curl:8 -u ci:" + fake, "docker run --entrypoint=docker docker:cli run --entrypoint=curl -u 1000:1000 curl:8 -u ci:XXXXXX"},
+		{"docker run --entrypoint docker docker:cli run --entrypoint curl -u 1000:1000 curl:8 -u ci:" + fake, "docker run --entrypoint docker docker:cli run --entrypoint curl -u 1000:1000 curl:8 -u ci:XXXXXX"},
+		{"podman run --name etcdctl --passwd-entry a:b --group-entry a:b --user 1000:1000 etcd:v3", "podman run --name etcdctl --passwd-entry XXXXXX --group-entry a:b --user 1000:1000 etcd:v3"},
+		{"docker container create --name etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "docker container create --name etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"docker run --name etcdctl --entrypoint docker docker:cli run --user 1000:1000 alpine", "docker run --name etcdctl --entrypoint docker docker:cli run --user 1000:1000 alpine"},
+		{"podman run --name etcdctl img docker run --user 1000:1000 etcd:v3 etcdctl --user root:" + fake, "podman run --name etcdctl img docker run --user 1000:1000 etcd:v3 etcdctl --user root:XXXXXX"},
+		// A client named after the image keeps its flags past its own run.
+		{"docker run --name etcdctl alpine podman run --creds bob:" + fake + " img", "docker run --name etcdctl alpine podman run --creds bob:XXXXXX img"},
+		{"podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"docker run --name etcdctl --entrypoint docker docker:cli exec --user 1000:1000 c sh", "docker run --name etcdctl --entrypoint docker docker:cli exec --user 1000:1000 c sh"},
+		{"docker run --name etcdctl --entrypoint docker docker:cli exec c etcdctl --user root:" + fake, "docker run --name etcdctl --entrypoint docker docker:cli exec c etcdctl --user root:XXXXXX"},
+		{"podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"docker run --entrypoint=/usr/bin/curl -u 1000:1000 img:8 -u ci:" + fake, "docker run --entrypoint=/usr/bin/curl -u 1000:1000 img:8 -u ci:XXXXXX"},
+		{"docker compose run --entrypoint=curl web -u ci:" + fake, "docker compose run --entrypoint=curl web -u ci:XXXXXX"},
+		{"docker exec web sudo -n curl -u ci:" + fake + " https://a.example.com", "docker exec web sudo -n curl -u ci:XXXXXX https://a.example.com"},
+		{"docker run web sudo -n curl -u ci:" + fake + " https://a.example.com", "docker run web sudo -n curl -u ci:XXXXXX https://a.example.com"},
+		{"docker run --name curl a.example.com/login -u ci:" + fake, "docker run --name curl a.example.com/login -u ci:XXXXXX"},
+		{"docker run --name curl curl:8 -u ci:" + fake + " https://a.example.com", "docker run --name curl curl:8 -u ci:XXXXXX https://a.example.com"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	argv := []string{"skopeo", "copy", "--src-creds", "ci:" + fake, "--dest-creds=ci:" + fake, "docker://a/app", "docker://b/app"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"skopeo", "copy", "--src-creds", "ci:XXXXXX", "--dest-creds=ci:XXXXXX", "docker://a/app", "docker://b/app"}, argv)
 }
 
 func TestRedactArg_CurlCookie(t *testing.T) {

@@ -3,15 +3,20 @@ package opaprocessor
 import (
 	"encoding/json"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 const (
@@ -565,6 +570,11 @@ var userPasswordClients = map[string]userPasswordFlags{
 	"smbtree":    {[]string{"-U", "--user"}, "%"},
 	"rpcclient":  {[]string{"-U", "--user"}, "%"},
 	"net":        {[]string{"-U", "--user"}, "%"},
+	"etcdctl":    {[]string{"--user"}, ":"},
+	// skopeo copy and sync also take --screds and --dcreds as short names.
+	"skopeo":  {[]string{"--creds", "--src-creds", "--screds", "--dest-creds", "--dcreds"}, ":"},
+	"podman":  {[]string{"--creds"}, ":"},
+	"buildah": {[]string{"--creds"}, ":"},
 	// lftp splits user and password at the first ',', or failing that the
 	// first space, or failing that the first ':'. Masking from the first of
 	// any of them still hides the whole password.
@@ -677,6 +687,15 @@ type argState struct {
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
+	// runOptions is set between docker run or create and the image.
+	// valueClients are the clients named by an option value there, as in
+	// --name etcdctl. They wait for the image, since a -u or --user before it
+	// is the run's own.
+	runOptions   bool
+	valueClients []string
+	// outerSeps is userSeps without those clients. A run after the image starts
+	// a runtime of its own, where they do not apply.
+	outerSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
@@ -744,6 +763,37 @@ var runValueOptions = map[string]struct{}{
 	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
 	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
 	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+	// The other value options of docker run and podman run.
+	"-a": {}, "--arch": {}, "--attach": {}, "--authfile": {}, "--blkio-weight": {},
+	"--blkio-weight-device": {}, "--cert-dir": {}, "--cgroup-conf": {}, "--cgroup-parent": {},
+	"--cgroupns": {}, "--cgroups": {}, "--chrootdirs": {}, "--cidfile": {},
+	"--conmon-pidfile": {}, "--cpu-count": {}, "--cpu-percent": {}, "--cpu-period": {},
+	"--cpu-quota": {}, "--cpu-rt-period": {}, "--cpu-rt-runtime": {}, "--cpu-shares": {},
+	"--cpuset-cpus": {}, "--cpuset-mems": {}, "--creds": {}, "--decryption-key": {},
+	"--detach-keys": {}, "--device-cgroup-rule": {}, "--device-read-bps": {},
+	"--device-read-iops": {}, "--device-write-bps": {}, "--device-write-iops": {},
+	"--dns-opt": {}, "--dns-option": {}, "--dns-search": {}, "--domainname": {},
+	"--env-merge": {}, "--gidmap": {}, "--gpus": {}, "--group-add": {}, "--health-cmd": {},
+	"--health-interval": {}, "--health-log-destination": {}, "--health-max-log-count": {},
+	"--health-max-log-size": {}, "--health-on-failure": {}, "--health-retries": {},
+	"--health-start-interval": {}, "--health-start-period": {}, "--health-startup-cmd": {},
+	"--health-startup-interval": {}, "--health-startup-retries": {},
+	"--health-startup-success": {}, "--health-startup-timeout": {}, "--health-timeout": {},
+	"--hosts-file": {}, "--hostuser": {}, "--image-volume": {}, "--init-ctr": {},
+	"--init-path": {}, "--io-maxbandwidth": {}, "--io-maxiops": {}, "--ip": {}, "--ip6": {},
+	"--ipc": {}, "--isolation": {}, "--kernel-memory": {}, "--link": {}, "--link-local-ip": {},
+	"--log-driver": {}, "--log-opt": {}, "--mac-address": {}, "--memory-reservation": {},
+	"--memory-swap": {}, "--memory-swappiness": {}, "--net-alias": {}, "--network-alias": {},
+	"--oom-score-adj": {}, "--os": {}, "--personality": {}, "--pid": {}, "--pidfile": {},
+	"--pids-limit": {}, "--passwd-entry": {}, "--group-entry": {},
+	"--retry": {}, "--uidmap": {}, "--pod": {}, "--pod-id-file": {}, "--preserve-fd": {},
+	"--preserve-fds": {}, "--rdt-class": {}, "--requires": {}, "--retry-delay": {},
+	"--sched-policy": {}, "--sdnotify": {}, "--seccomp-policy": {}, "--secret": {},
+	"--security-opt": {}, "--shm-size": {}, "--shm-size-systemd": {}, "--stop-signal": {},
+	"--stop-timeout": {}, "--subgidname": {}, "--subuidname": {}, "--sysctl": {},
+	"--systemd": {}, "--timeout": {}, "--tz": {}, "--ulimit": {}, "--umask": {},
+	"--unsetenv": {}, "--userns": {}, "--uts": {}, "--variant": {}, "--volume-driver": {},
+	"--volumes-from": {},
 }
 
 // takesRunValue reports whether word is a run option that takes the next
@@ -1333,6 +1383,27 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			// open is text.
 			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
 		}
+		optionValue := registryValue || runValue
+		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
+			// This word is the image.
+			var outer map[string]string
+			if len(s.valueClients) > 0 {
+				outer = map[string]string{}
+				maps.Copy(outer, s.userSeps)
+			}
+			for _, client := range s.valueClients {
+				s.addUserClient(client)
+			}
+			s.outerSeps = outer
+			s.runOptions, s.valueClients = false, nil
+		} else if (name == "run" || name == "create" || name == "exec") && s.registry && !s.registryOther && !optionValue {
+			// exec enters a running container, so no image follows it.
+			s.runOptions = name != "exec"
+			if s.outerSeps != nil {
+				s.userSeps, s.outerSeps = s.outerSeps, nil
+			}
+		}
+
 		switch name {
 		case "open", "connect":
 			// open in an lftp script, or its alias connect, is lftp's: it
@@ -1353,8 +1424,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.kubectl = kubectlSubcommand
 			}
 			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok {
-				s.addUserFlags(client)
+			if _, ok := userPasswordClients[name]; ok && s.runOptions && optionValue {
+				s.valueClients = append(s.valueClients, name)
+			} else if ok {
+				s.addUserClient(name)
 			}
 			if pf, ok := clientPasswordFlags[name]; ok {
 				if s.passwordFlags == nil {
@@ -1387,8 +1460,9 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.passwordFlags = map[string]bool{}
 			}
 			s.passwordFlags["-p"] = true
-		case name == "registry" || name == "auth":
-			// The group of helm registry login and crane auth login.
+		case name == "registry" || name == "auth" || name == "container":
+			// The group of helm registry login, crane auth login and docker
+			// container run.
 		default:
 			s.registryOther = !s.entrypoint
 		}
@@ -1401,7 +1475,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	}
 	// --entrypoint=docker is an assignment, so it is read apart from names.
 	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
-		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+		name := value[strings.LastIndex(value, "/")+1:]
+		if _, ok := userPasswordClients[name]; ok && s.runOptions {
+			s.valueClients = append(s.valueClients, name)
+		} else if ok {
+			s.addUserClient(name)
+		}
+		if _, client := registryClients[name]; client {
 			s.registryOther, s.valueClient, s.entrypoint = false, true, true
 		}
 	}
@@ -1681,6 +1761,13 @@ func lftpCommand(name string) (command string, ok bool) {
 	return command, true
 }
 
+// addUserClient reads the options of the named client from here on.
+func (s *argState) addUserClient(name string) {
+	s.curl = s.curl || name == "curl"
+	s.lftp = s.lftp || name == "lftp"
+	s.addUserFlags(userPasswordClients[name])
+}
+
 // addUserFlags records the user flags of a client named in the command.
 func (s *argState) addUserFlags(client userPasswordFlags) {
 	if s.userSeps == nil {
@@ -1689,6 +1776,10 @@ func (s *argState) addUserFlags(client userPasswordFlags) {
 	for _, flag := range client.flags {
 		if !strings.Contains(s.userSeps[flag], client.sep) {
 			s.userSeps[flag] += client.sep
+		}
+		// A client named after the image stays known in a nested run.
+		if s.outerSeps != nil && !strings.Contains(s.outerSeps[flag], client.sep) {
+			s.outerSeps[flag] += client.sep
 		}
 	}
 }
@@ -3611,6 +3702,12 @@ func arithmeticEnd(s string, i int) (int, bool) {
 	return 0, false
 }
 
+// startsShellComment reports whether s[i] starts a shell comment, given
+// whether the scanner is at the start of an unquoted shell word.
+func startsShellComment(s string, i int, wordStart bool) bool {
+	return s[i] == '#' && wordStart
+}
+
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
 // index of the (( to the index of its last ). A (( with a backslash or a
 // backtick in it is left out, since counting its parentheses could then take
@@ -3630,9 +3727,42 @@ func arithmeticEnds(s string) map[int]int {
 	braces, commands := 0, 0
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
+	doubleQuoted := false
+	wordStart := true
+	// Quote state and plain parentheses are local to each command substitution.
+	type quoteScope struct {
+		outerDouble bool
+		parens      int
+		backtick    bool
+	}
+	var scopes []quoteScope
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
+		}
+		if !doubleQuoted && braces == 0 && startsShellComment(s, i, wordStart) {
+			open, commands = open[:0], 0
+			inBacktick := len(scopes) > 0 && scopes[len(scopes)-1].backtick
+			for i < len(s) && s[i] != '\n' && (!inBacktick || s[i] != '`' || escapedAt(s, i)) {
+				i++
+			}
+			if i < len(s) && s[i] == '`' {
+				// Process the closing backtick that ends the substitution.
+				i--
+			} else {
+				wordStart = true
+			}
+			continue
+		}
+		if s[i] == '\'' && !doubleQuoted {
+			open, commands = open[:0], 0
+			next := strings.IndexByte(s[i+1:], '\'')
+			if next < 0 {
+				break
+			}
+			i += next + 1
+			wordStart = false
+			continue
 		}
 		if strings.HasPrefix(s[i:], "=~") {
 			return ends
@@ -3660,17 +3790,45 @@ func arithmeticEnds(s string) map[int]int {
 			if i > 0 && s[i-1] == '$' {
 				braces++
 			}
+			wordStart = false
 		case '}':
 			braces = max(braces-1, 0)
+			wordStart = false
 		case '\\':
 			open, commands = open[:0], 0
+			if len(scopes) > 0 && scopes[len(scopes)-1].backtick && scopes[len(scopes)-1].outerDouble &&
+				i+1 < len(s) && s[i+1] == '"' {
+				doubleQuoted = !doubleQuoted
+				wordStart = false
+			} else if i+1 >= len(s) || s[i+1] != '\n' {
+				wordStart = false
+			}
 			i++
 		case '(':
+			command := startsCommand(s, i)
+			if command {
+				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted})
+				doubleQuoted = false
+			} else if !doubleQuoted && len(scopes) > 0 && !scopes[len(scopes)-1].backtick {
+				scopes[len(scopes)-1].parens++
+			}
 			open = append(open, i)
-			if startsCommand(s, i) {
+			if command {
 				commands++
 			}
+			wordStart = true
 		case ')':
+			closedCommand := false
+			if len(scopes) > 0 && !doubleQuoted && !scopes[len(scopes)-1].backtick {
+				if scopes[len(scopes)-1].parens == 0 {
+					doubleQuoted = scopes[len(scopes)-1].outerDouble
+					scopes = scopes[:len(scopes)-1]
+					closedCommand = true
+				} else {
+					scopes[len(scopes)-1].parens--
+				}
+			}
+			wordStart = !closedCommand
 			if len(open) == 0 {
 				continue
 			}
@@ -3683,8 +3841,28 @@ func arithmeticEnds(s string) map[int]int {
 				ends[start] = i
 			}
 			lastOpen, lastClose = start, i
-		case '\n', '"', '\'', '`':
+		case '\n':
 			open, commands = open[:0], 0
+			wordStart = true
+		case '`':
+			open, commands = open[:0], 0
+			if len(scopes) > 0 && scopes[len(scopes)-1].backtick {
+				doubleQuoted = scopes[len(scopes)-1].outerDouble
+				scopes = scopes[:len(scopes)-1]
+				wordStart = false
+			} else {
+				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted, backtick: true})
+				doubleQuoted = false
+				wordStart = true
+			}
+		case '"':
+			doubleQuoted = !doubleQuoted
+			open, commands = open[:0], 0
+			wordStart = false
+		case ' ', '\t', ';', '&', '|', '<', '>':
+			wordStart = true
+		default:
+			wordStart = false
 		}
 	}
 	return ends
@@ -3726,7 +3904,7 @@ func hidesConditionalEnd(s string, i int) bool {
 
 // startsCommand reports whether the ( at i is that of a $( ) command.
 func startsCommand(s string, i int) bool {
-	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(")
+	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(") && !escapedAt(s, i-1)
 }
 
 // outerArithmeticEnd is arithmeticEnd for the outermost (( among the ( in open.
@@ -4014,7 +4192,9 @@ func scanSubstitution(s string, i int) (int, bool) {
 // sh rules.
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
+	braces := 0
 	var quote byte
+	wordStart := true
 	for i += 2; i < len(s); i++ {
 		c := s[i]
 		switch {
@@ -4023,6 +4203,9 @@ func scanCommandSubstitution(s string, i int) int {
 				quote = 0
 			}
 		case c == '\\':
+			if i+1 >= len(s) || s[i+1] != '\n' {
+				wordStart = false
+			}
 			i++
 		case quote == '"':
 			if c == '"' {
@@ -4030,19 +4213,39 @@ func scanCommandSubstitution(s string, i int) int {
 			} else if end, ok := scanSubstitution(s, i); ok {
 				i = end
 			}
+		case braces == 0 && startsShellComment(s, i, wordStart):
+			wordStart = true
+			for i+1 < len(s) && s[i+1] != '\n' {
+				i++
+			}
+		case c == '{' && i > 0 && s[i-1] == '$' && !escapedAt(s, i-1):
+			braces++
+			wordStart = false
+		case c == '}' && braces > 0:
+			braces--
+			wordStart = false
 		case c == '\'' || c == '"':
 			quote = c
+			wordStart = false
 		case isProcessSubstitutionStart(s, i):
 			i = scanCommandSubstitution(s, i)
+			wordStart = false
 		case isSubstitutionStart(s, i):
 			i, _ = scanSubstitution(s, i)
+			wordStart = false
 		case c == '(':
 			depth++
+			wordStart = true
 		case c == ')':
 			depth--
 			if depth == 0 {
 				return i
 			}
+			wordStart = true
+		case strings.IndexByte(" \t\n;&|<>", c) >= 0:
+			wordStart = true
+		default:
+			wordStart = false
 		}
 	}
 	return len(s)
@@ -4321,7 +4524,7 @@ func RedactTerraformValues(session *cautils.OPASessionObj) {
 	}
 	redactRulesInFindings(session)
 	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
-		redactTerraformResource(res, session.TerraformSourceLocations)
+		redactTerraformResource(res, session.TerraformSourceLocations, session.ShowSecrets)
 		return true
 	})
 }
@@ -4360,8 +4563,9 @@ func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]an
 			return true
 		}
 		rules, _ := res.GetObject()["rules"].([]any)
-		for _, field := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
-			if len(field) == 0 || field[0] != "rules" {
+		for _, sensitive := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
+			field := sensitive.Path
+			if sensitive.NullOnly || len(field) == 0 || field[0] != "rules" {
 				continue
 			}
 			for i, rule := range rules {
@@ -4396,14 +4600,16 @@ func redactCollectedRules(object map[string]any, collected map[string][][]any) {
 	}
 }
 
-func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
+// redactTerraformResource masks the sensitive fields of res. With showSecrets, evidence
+// has the values, so a null isn't hidden.
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, showSecrets bool) {
 	if res == nil {
 		return
 	}
 	object := res.GetObject()
 	if objectsenvelopes.IsTypeRegoResponseVector(object) {
 		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
-			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations, showSecrets)
 			return nil
 		})
 		return
@@ -4415,8 +4621,12 @@ func redactTerraformResource(res workloadinterface.IMetadata, locations map[stri
 	// The containers are Kubernetes types here, see removePodData.
 	normalized := pathparse.NormalizeForPathExtraction(object)
 	for _, field := range fields {
-		if !isNameField(field) {
-			redactField(normalized, field, slices.Contains(field, "resources"))
+		switch {
+		case isNameField(field.Path):
+		case field.Null && !showSecrets:
+			redactTerraformField(normalized, field)
+		case !field.NullOnly:
+			redactField(normalized, field.Path, slices.Contains(field.Path, "resources"))
 		}
 	}
 	maps.Copy(object, normalized)
@@ -4436,8 +4646,36 @@ func isNameField(field []any) bool {
 	return false
 }
 
-// redactField masks the field at path in value. Only text can hold the mask. A
-// number, a boolean or a resource quantity becomes null, as printers can't
+// redactTerraformField masks field, which is hidden also if it is null, in object.
+func redactTerraformField(object map[string]any, field cautils.SensitiveField) {
+	t := cel.FieldType(object, field.Path)
+	if t == nil {
+		if cel.FieldType(object, []any{"kind"}) != nil {
+			// Kubernetes doesn't know this field of a built-in kind, or writes it in another
+			// case, so it isn't known either what can be read there.
+			if !field.NullOnly {
+				redactField(object, field.Path, slices.Contains(field.Path, "resources"))
+			}
+			return
+		}
+		t = customResourceFieldType(object, field.Path)
+	}
+	mask, scalar := terraformMask(t, field)
+	// The Kubernetes types leave out a field of a container that is null, false, 0 or empty,
+	// but also one that they don't know.
+	inContainer := slices.ContainsFunc(field.Path, func(key any) bool {
+		return key == "containers" || key == "initContainers" || key == "ephemeralContainers"
+	})
+	setField(object, field.Path, func(value any) any {
+		if scalar {
+			return mask
+		}
+		return redactField(value, nil, slices.Contains(field.Path, "resources"))
+	}, scalar && (field.Unset || inContainer && t != nil))
+}
+
+// redactField masks the field at path in value, if it has one. Only text can hold the
+// mask. A number, a boolean or a resource quantity becomes null, as printers can't
 // decode containers with a value of the wrong type.
 func redactField(value any, path []any, quantity bool) any {
 	if len(path) == 0 {
@@ -4454,6 +4692,84 @@ func redactField(value any, path []any, quantity bool) any {
 	case []any:
 		if i, ok := path[0].(int); ok && i < len(v) {
 			v[i] = redactField(v[i], path[1:], quantity)
+		}
+	}
+	return value
+}
+
+// terraformMask returns what a report shows for field, whose type is t or not known: XXXXXX
+// if the field can hold text and null if not, as printers can't decode containers with a
+// value of the wrong type. It must not depend on the value, or it tells whether that is
+// null. Only if the type isn't known, the type of the value has to do. scalar isn't set if
+// the field holds an object or a list.
+func terraformMask(t reflect.Type, field cautils.SensitiveField) (mask any, scalar bool) {
+	switch {
+	case t == nil:
+		if field.Text && !slices.Contains(field.Path, "resources") {
+			return redactedValue, true
+		}
+		return nil, true
+	case t == reflect.TypeFor[resource.Quantity](), t == reflect.TypeFor[metav1.Time](), t == reflect.TypeFor[metav1.MicroTime]():
+		return nil, true
+	case t == reflect.TypeFor[intstr.IntOrString](), t == reflect.TypeFor[[]byte]():
+		return redactedValue, true
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return redactedValue, true
+	case reflect.Struct, reflect.Map, reflect.Slice:
+		return nil, false
+	}
+	return nil, true
+}
+
+// customResourceFieldType returns the type of the field at path in object, whose kind
+// isn't built in, or nil if it isn't known. The metadata of all objects is the same, and
+// printers read the pod template of any kind like the one of the built-in kind that has
+// it in the same place.
+func customResourceFieldType(object map[string]any, path []any) reflect.Type {
+	kind, _ := object["kind"].(string)
+	like := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment"}
+	switch kind {
+	case "Pod":
+		like = map[string]any{"apiVersion": "v1", "kind": "Pod"}
+	case "CronJob":
+		like = map[string]any{"apiVersion": "batch/v1", "kind": "CronJob"}
+	}
+	podSpec := workloadinterface.PodSpec(kind)
+	inTemplate := kind != "Namespace" // has no pod template, but PodSpec takes it for a pod
+	for i, key := range podSpec[:len(podSpec)-1] {
+		inTemplate = inTemplate && len(path) > i && path[i] == key
+	}
+	if !inTemplate && (len(path) == 0 || path[0] != "metadata") {
+		return nil
+	}
+	return cel.FieldType(like, path)
+}
+
+// setField replaces the single value at path in value by what mask returns for it, and
+// returns value. An object or a list at path stays, as its sensitive fields have paths of
+// their own. If addMissing is set, the object at the end of path gets a missing field.
+func setField(value any, path []any, mask func(any) any, addMissing bool) any {
+	switch v := value.(type) {
+	case map[string]any:
+		if len(path) == 0 {
+			return v
+		}
+		key, isKey := path[0].(string)
+		if old, ok := v[key]; isKey && (ok || addMissing && len(path) == 1) {
+			v[key] = setField(old, path[1:], mask, addMissing)
+		}
+	case []any:
+		if len(path) == 0 {
+			return v
+		}
+		if i, ok := path[0].(int); ok && i < len(v) {
+			v[i] = setField(v[i], path[1:], mask, addMissing)
+		}
+	default:
+		if len(path) == 0 {
+			return mask(v)
 		}
 	}
 	return value

@@ -47,7 +47,7 @@ func renderOverlay(t *testing.T, overlayDir string) map[string]interface{} {
 	m, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), overlayDir)
 	require.NoError(t, err)
 	for _, res := range m.Resources() {
-		if name := res.GetName(); !strings.HasSuffix(name, "my-app") && name != "renamed" {
+		if name := res.GetName(); !strings.Contains(name, "my-app") && name != "renamed" {
 			continue
 		}
 		out, err := res.AsYAML()
@@ -122,6 +122,15 @@ func fixOverlayPathFrom(t *testing.T, root, overlayDir, relativePath, path strin
 
 func fixOverlayValueFrom(t *testing.T, root, overlayDir, relativePath, path, value string) (int, []error) {
 	t.Helper()
+	return fixOverlayValuesFrom(t, root, overlayDir, relativePath, map[string]string{path: value})
+}
+
+func fixOverlayValuesFrom(t *testing.T, root, overlayDir, relativePath string, values map[string]string) (int, []error) {
+	t.Helper()
+	expressions := make(map[string]armotypes.FixPath, len(values))
+	for path, value := range values {
+		expressions[path] = armotypes.FixPath{Path: path, Value: value}
+	}
 	rendered := renderOverlay(t, overlayDir)
 	handler := &FixHandler{localBasePath: root, reportObj: &reporthandlingv2.PostureReport{}}
 	return handler.ApplyChanges(context.Background(), []ResourceFixInfo{{
@@ -138,7 +147,7 @@ func fixOverlayValueFrom(t *testing.T, root, overlayDir, relativePath, path, val
 		kustomizeOverlayDir: overlayDir,
 		FilePath:            filepath.Join(overlayDir, "kustomization.yaml"),
 		reportedPath:        overlayDir,
-		YamlExpressions:     map[string]armotypes.FixPath{path: {Path: path, Value: value}},
+		YamlExpressions:     expressions,
 	}})
 }
 
@@ -1138,6 +1147,88 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 	}
 }
 
+// Kustomize applies replicas to every resource that has the name, or had it before a rename.
+func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
+	const rename = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: renamed}\n"
+	const replicas = "replicas: [{name: %s, count: 7}]\n"
+	remembered := func(domain string) string { // an earlier name that the manifest brings itself
+		var annotations string
+		for key, value := range map[string]string{"Names": "app", "Kinds": "Deployment", "Namespaces": "default"} {
+			annotations += "    ? \"" + domain + "/previous" + key + "\"\n    : " + value + "\n"
+		}
+		return "  annotations:\n" + annotations
+	}
+	for _, tt := range []struct {
+		name, baseFields, overlayFields, entry string
+		annotations                            string // of the manifest
+		written                                bool   // by Kustomize, after the patches
+		refused                                bool
+	}{
+		{name: "the name", entry: "my-app", written: true, refused: true},
+		{name: "a part of the name", entry: "app"},
+		{name: "the start of the name", entry: "my"},
+		{name: "the start of the name, with a dot in the suffix", overlayFields: "nameSuffix: .p\n", entry: "my-a"},
+		{name: "the name before a prefix", overlayFields: "namePrefix: x-\n", entry: "my-app", written: true, refused: true},
+		{name: "the name with a prefix", overlayFields: "namePrefix: x-\n", entry: "x-my-app", written: true, refused: true},
+		{name: "a part of the name before a prefix", overlayFields: "namePrefix: x-\n", entry: "app"},
+		{name: "the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "my-app", written: true, refused: true},
+		{name: "a part of the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "app"},
+		{name: "the name before a prefix that YAML reads as a date", overlayFields: "namePrefix: 2026-12-31\n", entry: "my-app", written: true, refused: true},
+		{name: "the name before a suffix that YAML reads as a date", overlayFields: "nameSuffix: 2026-12-31\n", entry: "my-app", written: true, refused: true},
+		{name: "the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "my-app", written: true, refused: true},
+		{name: "the name between two prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "a-my-app", written: true, refused: true},
+		{name: "the name between a suffix and a prefix", baseFields: "nameSuffix: -v1\n", overlayFields: "namePrefix: b-\n", entry: "my-app-v1", written: true, refused: true},
+		{name: "a part of the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "app"},
+		{name: "the name before a patch", overlayFields: rename, entry: "my-app", written: true, refused: true},
+		{name: "the name before a patch of the base", baseFields: rename, entry: "my-app", written: true, refused: true},
+		{name: "the name before, says the manifest", annotations: remembered("internal.config.kubernetes.io"), entry: "app", written: true, refused: true},
+		{name: "the name before, with an escaped letter", annotations: remembered(`internal.config.kubernetes.\u0069o`), entry: "app", written: true, refused: true},
+		{name: "the name before, with a short escape", annotations: remembered(`internal.config.kubernetes.\x69o`), entry: "app", written: true, refused: true},
+		{name: "the name before, with a long escape", annotations: remembered(`internal.config.kubernetes.\U00000069o`), entry: "app", written: true, refused: true},
+		{name: "the name before, over two lines", annotations: remembered("internal.config.\\\n      kubernetes.io"), entry: "app", written: true, refused: true},
+		{name: "a part of the name, with other escapes", annotations: "  annotations: {note: \"caf\\u00e9 \\x41\"}\n", entry: "app"},
+		{name: "a part of the name, with a field that is not read", overlayFields: "buildMetadata: [managedByLabel]\n", entry: "app", refused: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			other := "app" // Kustomize needs a resource for every entry
+			if !tt.written {
+				other = tt.entry
+			}
+			root, overlayDir := writeHardenedOverlay(t, "  - app.yaml\n"+tt.baseFields, tt.overlayFields+fmt.Sprintf(replicas, tt.entry))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "app.yaml"),
+				[]byte(strings.Replace(overlayContainersBase, "name: my-app", "name: "+other, 1)), 0600))
+			manifest := filepath.Join(root, "base", "deployment.yaml")
+			content, err := os.ReadFile(manifest)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(content), "metadata:\n", "metadata:\n"+tt.annotations, 1)), 0600)) // #nosec G703 -- the path is in the temporary folder of the test
+			require.Equal(t, tt.written, valueAt(renderOverlay(t, overlayDir), "spec.replicas") != nil)
+
+			fix := func() (int, []error) {
+				return fixOverlayValueFrom(t, root, overlayDir, "base/deployment.yaml", "spec.replicas", "3")
+			}
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			assert.Equal(t, "3", fmt.Sprint(valueAt(renderOverlay(t, overlayDir), "spec.replicas")))
+		})
+	}
+}
+
+// A fix that renames the resource runs before the replicas, which then apply to the new name.
+func TestApplyKustomizeOverlay_ReplicasOfTheNameInTheFix(t *testing.T) {
+	root, overlayDir := writeHardenedOverlay(t, "  - app.yaml\n", "replicas: [{name: app, count: 7}]\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "app.yaml"), // Kustomize needs a resource for every entry
+		[]byte(strings.NewReplacer("name: my-app", "name: app", "kind: Deployment", "kind: StatefulSet").Replace(overlayContainersBase)), 0600))
+	require.Nil(t, valueAt(renderOverlay(t, overlayDir), "spec.replicas"))
+
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayValuesFrom(t, root, overlayDir, "base/deployment.yaml", map[string]string{"metadata.name": "app", "spec.replicas": "3"})
+	})
+}
+
 // The fields of the overlay do not matter for a fix next to them if the base has the parent.
 func TestApplyKustomizeOverlay_ImagesOfTheOverlay(t *testing.T) {
 	const inject = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n" +
@@ -1226,6 +1317,283 @@ func TestApplyKustomizeOverlay_ContentOfEarlierParentIsKept(t *testing.T) {
 			require.NoError(t, os.WriteFile(generated[0], []byte(tt.patch), 0600))
 
 			requireRefused(t, overlayDir, func() (int, []error) { return fix(tt.field) })
+		})
+	}
+}
+
+func TestApplyKustomizeOverlay_LaterRemoval(t *testing.T) {
+	const insert = `- op: add
+  path: /spec/template/spec/containers/0
+  value: {name: sidecar, image: busybox, securityContext: {runAsUser: 123}}
+`
+	const contextPath = "/spec/template/spec/containers/0/securityContext"
+	const fixPath = "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem"
+	for _, tc := range []struct {
+		name, patch                          string
+		file, other, refuse, shifted, prefix bool
+	}{
+		{name: "remove after restoring index", patch: insert + "- op: remove\n  path: /spec/template/spec/containers/0\n- op: remove\n  path: " + contextPath, refuse: true},
+		{name: "remove sidecar context", patch: insert + "- op: remove\n  path: " + contextPath, shifted: true},
+		{name: "remove shifted app context", patch: insert + "- op: remove\n  path: /spec/template/spec/containers/1/securityContext", shifted: true, refuse: true},
+		{name: "rendered selector", patch: "- op: remove\n  path: " + contextPath, prefix: true, refuse: true},
+		{name: "unused from", patch: "- op: remove\n  path: " + contextPath + "/runAsUser\n  from: {}"},
+		{name: "replace parent", patch: "- op: replace\n  path: " + contextPath + "\n  value: {runAsUser: 123}", refuse: true},
+		{name: "add parent", patch: "- op: add\n  path: " + contextPath + "\n  value: {runAsUser: 123}", refuse: true},
+		{name: "parent", patch: "- op: remove\n  path: " + contextPath, refuse: true},
+		{name: "move parent", patch: "- op: move\n  from: " + contextPath + "\n  path: /spec/template/spec/containers/0/previous", refuse: true},
+		{name: "exact field in file", patch: "- op: remove\n  path: " + contextPath + "/readOnlyRootFilesystem", file: true, refuse: true},
+		{name: "other target", patch: "- op: remove\n  path: " + contextPath, other: true},
+		{name: "unrelated sibling", patch: "- op: remove\n  path: " + contextPath + "/runAsUser"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := `patchesJson6902:
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: my-app
+`
+			if tc.prefix {
+				fields = "namePrefix: dev-\nnamespace: prod\n" + strings.Replace(fields, "name: my-app", "name: dev-my-app\n    namespace: prod", 1)
+			}
+			if tc.other {
+				fields = strings.Replace(fields, "name: my-app", "name: my-app-other", 1)
+			}
+			files := map[string]string{}
+			if tc.file {
+				fields += "  path: later.yaml\n"
+				files["later.yaml"] = tc.patch
+			} else {
+				fields += "  patch: |-\n    " + strings.ReplaceAll(tc.patch, "\n", "\n    ") + "\n"
+			}
+			root, dir := writeOverlay(t, fields, files)
+			// The base patch supplies the field before the overlay removes it.
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "kustomization.yaml"), []byte(`resources: [deployment.yaml]
+patches:
+- target: {kind: Deployment, name: my-app}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/securityContext/readOnlyRootFilesystem
+      value: false
+`), 0600))
+			apply := func() (int, []error) {
+				path := fixPath
+				if tc.shifted {
+					path = strings.Replace(path, "[0]", "[1]", 1)
+				}
+				count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", path)
+				app := overlayContainersByName(t, renderOverlay(t, dir))["app"]
+				ctx, _ := app["securityContext"].(map[string]interface{})
+				t.Logf("applied=%d errors=%d rendered readOnlyRootFilesystem=%v", count, len(errs), ctx["readOnlyRootFilesystem"])
+				if tc.refuse {
+					require.Zero(t, count)
+				} else {
+					require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+				}
+				return count, errs
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				require.NoDirExists(t, filepath.Join(dir, "patches"))
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
+func TestLaterOverlaySelectors(t *testing.T) {
+	const target = "group: apps, version: v1, kind: Deployment, name: my-app"
+	const remove = `  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext
+`
+	const insert = `  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0
+      value: {name: sidecar, image: busybox}
+`
+	for _, tc := range []struct {
+		name, selector        string
+		skippedInsert, refuse bool
+	}{
+		{"overlay source", "labelSelector: tier=db", false, false},
+		{"label misses", "labelSelector: tier=db", false, false},
+		{"annotation misses", "annotationSelector: owner=db", false, false},
+		{"both match", "labelSelector: tier=web, annotationSelector: owner=web", false, true},
+		{"skipped insertion", "labelSelector: tier=db", true, true},
+		{"skipped annotation insertion", "annotationSelector: owner=db", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := "patchesJson6902:\n- target: {" + target + ", " + tc.selector + "}\n"
+			if tc.skippedInsert {
+				fields += insert + "- target: {" + target + "}\n"
+			}
+			root, dir := writeOverlay(t, fields+remove, nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				source := "base/deployment.yaml"
+				if tc.name == "overlay source" {
+					source = "overlays/prod"
+				}
+				count, errs := fixOverlayPathFrom(t, root, dir, source, "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+				app := overlayContainersByName(t, renderOverlay(t, dir))["app"]
+				ctx, _ := app["securityContext"].(map[string]interface{})
+				t.Logf("applied=%d errors=%d rendered readOnlyRootFilesystem=%v", count, len(errs), ctx["readOnlyRootFilesystem"])
+				if tc.refuse {
+					require.Zero(t, count)
+				} else {
+					require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+				}
+				return count, errs
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
+func TestLaterOverlayOriginalName(t *testing.T) {
+	root, dir := writeOverlay(t, `namePrefix: outer-
+patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/securityContext
+`, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "kustomization.yaml"), []byte("namePrefix: base-\nresources: [deployment.yaml]\n"), 0600))
+	base := strings.Replace(overlayContainersBase, "      containers:", "      securityContext: {runAsNonRoot: false}\n      containers:", 1)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+	requireRefused(t, dir, func() (int, []error) {
+		return fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.securityContext.runAsNonRoot")
+	})
+}
+
+func TestLaterOverlayList(t *testing.T) {
+	for _, field := range []string{"drop", "add"} {
+		t.Run(field, func(t *testing.T) {
+			root, dir := writeOverlay(t, `patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext/capabilities/`+field+"/0\n", nil)
+			base := strings.Replace(overlayContainersBase, "runAsUser: 1000", "capabilities: {drop: [NET_RAW], add: [SYS_TIME]}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				return fixOverlayValueFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.capabilities.drop", `["ALL"]`)
+			}
+			if field == "drop" {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			require.Equal(t, []interface{}{"ALL"}, valueAt(renderOverlay(t, dir), "spec.template.spec.containers[0].securityContext.capabilities.drop"))
+		})
+	}
+}
+
+func TestLaterOverlaySelectorWrites(t *testing.T) {
+	for _, tc := range []struct {
+		selector, field string
+		refuse          bool
+	}{
+		{"labelSelector: tier=web", "annotations", false},
+		{"annotationSelector: owner=web", "labels", false},
+		{"labelSelector: tier=web", "labels", true},
+		{"annotationSelector: owner=web", "annotations", true},
+	} {
+		t.Run(tc.selector+"/"+tc.field, func(t *testing.T) {
+			root, dir := writeOverlay(t, fmt.Sprintf(`patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: add
+      path: /metadata/%s
+      value: {patched: "yes"}
+`, tc.selector, tc.field), nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				return fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			rendered := renderOverlay(t, dir)
+			metadata := rendered["metadata"].(map[string]interface{})
+			require.Equal(t, "yes", metadata[tc.field].(map[string]interface{})["patched"])
+			app := overlayContainersByName(t, rendered)["app"]
+			ctx, _ := app["securityContext"].(map[string]interface{})
+			require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+		})
+	}
+}
+
+func TestLaterOverlayWildcardWithUnrelatedPatch(t *testing.T) {
+	root, dir := writeOverlay(t, `patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: other}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext
+`, nil)
+	base := overlayContainersBase + "        - name: sidecar\n          image: busybox\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+
+	count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[*].securityContext.readOnlyRootFilesystem")
+	require.Empty(t, errs)
+	require.Positive(t, count)
+	containers := overlayContainersByName(t, renderOverlay(t, dir))
+	for _, name := range []string{"app", "sidecar"} {
+		ctx, _ := containers[name]["securityContext"].(map[string]interface{})
+		require.Equal(t, true, ctx["readOnlyRootFilesystem"], name)
+	}
+}
+
+func TestLaterOverlaySkippedMetadataWrite(t *testing.T) {
+	for _, tc := range []struct {
+		first, second, field string
+	}{
+		{"annotationSelector: owner=web", "labelSelector: tier=db", "annotations"},
+		{"labelSelector: tier=web", "annotationSelector: owner=db", "labels"},
+		{"annotationSelector: owner=web", "labelSelector: tier=db, annotationSelector: owner=web", "annotations"},
+	} {
+		t.Run(tc.second, func(t *testing.T) {
+			root, dir := writeOverlay(t, fmt.Sprintf(`patchesJson6902:
+- target: {kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext/runAsUser
+- target: {kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: add
+      path: /metadata/%s/patched
+      value: "yes"
+`, tc.first, tc.second, tc.field), nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			rendered := renderOverlay(t, dir)
+			metadata := rendered["metadata"].(map[string]interface{})
+			require.NotContains(t, metadata[tc.field], "patched")
+			app := overlayContainersByName(t, rendered)["app"]
+			ctx, _ := app["securityContext"].(map[string]interface{})
+			require.NotContains(t, ctx, "runAsUser")
+			require.Equal(t, true, ctx["readOnlyRootFilesystem"])
 		})
 	}
 }

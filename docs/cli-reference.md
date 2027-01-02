@@ -32,6 +32,30 @@ kubescape scan [target] [flags]
 - Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
 - URL: Scans a Git repository or a folder or file in it
 
+#### Operator bundles
+
+Operators for the Operator Lifecycle Manager (OLM) are packaged with a
+`ClusterServiceVersion`, which holds the Deployments and the permissions of the
+operator. Kubescape scans the objects that OLM creates from its
+`spec.install.spec`:
+
+- A Deployment for each entry of `deployments`.
+- A Role and RoleBinding for each entry of `permissions`, and a ClusterRole and
+  ClusterRoleBinding for each entry of `clusterPermissions`. OLM adds a hash to
+  their names. In the report they are named after the operator and the service
+  account.
+
+The objects that have a namespace, and the service accounts in the bindings, are
+in the namespace of the `ClusterServiceVersion`. If it has none, they get
+`placeholder`, which bundles use by convention, because the operator is installed
+in the namespace of its subscription. The webhooks in
+`spec.webhookdefinitions` and the examples in annotations are not scanned.
+
+An entry that can't be read, such as a permission without `serviceAccountName`,
+is not scanned, and its manifest is listed among the skipped ones. The rest of
+the bundle is scanned, as is the rest of the Helm chart, Kustomize build or
+Terraform configuration it is in.
+
 #### Terraform file scope
 
 A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
@@ -66,8 +90,20 @@ Kubescape scans these resources of a Terraform module:
   with one object as YAML text in `yaml_body`. An `override_namespace` replaces
   the namespace in the text.
 
-A resource that needs a value Kubescape can't resolve, such as a data source or a
-file read with `file()`, is not scanned and is listed among the skipped manifests.
+A resource that needs a value Kubescape can't resolve, such as a data source, is not
+scanned and is listed among the skipped manifests.
+
+Expressions can use `path.module` and `path.root`, and read files with `file()`,
+`fileexists()`, `filebase64()`, `templatefile()` and the hash functions such as
+`filesha256()`. A relative path starts at the folder of the root module, where
+Terraform is usually run. Only regular files up to 1 MiB that are in the scanned
+folder and not excluded are read, also through symlinks. A resource that needs
+another file is not scanned, as above. To include files next to a module, scan a
+folder that contains both.
+
+If a module reads files, and the object of one of its resources is the same as in a
+manifest file of the scanned folder, it is only reported for that file. An example
+is a `kubectl_manifest` with `yaml_body = file("app.yaml")`.
 
 #### Aggregated ClusterRoles in files
 
@@ -86,23 +122,48 @@ include its rules.
 
 #### Sensitive Terraform variables
 
-Controls see the real value of a variable declared `sensitive = true`, but scan
-results do not carry it. Every field whose value comes from such a variable is
-overwritten, also when the value passes through locals, expressions, `for_each`,
-`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
-number, a boolean or a value under `resources` becomes `null`. As in Terraform,
-`nonsensitive()` declares that a value may be shown, and a value computed from a
-sensitive one, such as its hash, is sensitive too.
+Controls see the real value of a variable declared `sensitive = true`, but scan results
+do not carry it. Every field whose value comes from such a variable is overwritten, also
+when the value passes through locals, expressions, `for_each`, `dynamic` blocks or the
+inputs of a local module. A field that can hold text becomes `XXXXXX`; a number, a
+boolean, a time or a quantity such as a memory limit becomes `null`. A field that is set
+to the variable itself or a part of it looks the same if the value is `null`: also an
+argument with a single value, which Terraform leaves out then, is shown as if it had
+one. As in Terraform, `nonsensitive()` declares that a value may be shown, and a value
+computed from a sensitive one, such as its hash, is sensitive too.
 
 What this does not cover:
 
 - The `apiVersion`, `kind`, name and namespace of a resource and the names of its
   containers and environment variables, which the results use to say what a
-  finding is about, and the keys of maps.
+  finding is about.
+- The keys of maps and the number of elements in lists. A map or a list that is `null`
+  is shown as `null` or left out.
+- A `null` in any other expression than the variable itself, a part of it such as
+  `var.x[count.index]`, an object or a list of these, and `merge()` with a sensitive map
+  as an argument. For example, `tostring(var.x)`, `var.on ? var.x : null` and
+  `merge({ a = var.x }, {})` show a `null`. So does a module variable with a set or a
+  tuple type, an object with an empty key, and a key or an index from a variable or a
+  local with a sensitive part.
+  What such an expression shows depends on the value: text becomes `XXXXXX`, or `null`
+  under `resources`, and everything else `null`. Open text in it or next to it can be
+  shown, or overwritten, for `null` only.
+- Whether a value is text, in a field without a known type, such as the fields of a
+  custom resource outside of its metadata and its pod template. Text becomes `XXXXXX`
+  there, or `null` under `resources`, and everything else `null`. A `null` looks like
+  text only if its type is known to be a string, for example from `type = map(string)`,
+  and not after `merge()`.
+- Whether a resource is in the results at all. One with an expression that fails for
+  `null`, such as `"https://${var.x}"`, is listed among the skipped manifests then.
+- A `null` in a `List`, in an operator bundle, in the rules that an aggregated
+  ClusterRole has from others, in a field of a built-in kind that Kubernetes doesn't
+  know, and in a resource that another input of the scan has too, where it isn't
+  sensitive. It is shown there, and what the other fields show depends on the value.
 - The names of the scanned images in the results of `--scan-images`.
 - What a finding says by itself. A failed control for privileged containers tells
-  that `privileged` is `true`.
-- Evidence shown with `--show-secrets`.
+  that `privileged` is `true`. The line of an argument is only known if it isn't `null`.
+- Evidence shown with `--show-secrets`. With this flag, a sensitive `null` isn't hidden
+  in the results either, and what a field shows depends on the value.
 - Warnings in the scan log, which can quote a value if an expression fails.
 
 A manifest decoded from text that contains a sensitive value, for example with
@@ -196,7 +257,7 @@ function is not scanned, and is listed among the skipped manifests.
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
-| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
+| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence`, but it also changes how [sensitive Terraform variables](#sensitive-terraform-variables) are masked in the results | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted — see [watch mode](#watch-mode). Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
@@ -245,6 +306,12 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
+  Any file in the folder of a Terraform module counts, because expressions can
+  read it. From outside a module, `file()` and `templatefile()` inputs count if
+  they are named `.tftpl` or like a manifest.
+- The file that the output is redirected to, as in `--watch > watch.log`, never
+  starts a scan. A file that another program writes, such as `tee`, counts like
+  any other, so keep that one out of the watched directory.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no
@@ -1076,6 +1143,10 @@ automated report reconciliation is implemented (tracked in `#7607`), generate
 and apply the full scan's `--format policyreport` YAML, then prune obsolete
 reports explicitly after namespace or binding changes.
 
+For publishers, the [offline reconciliation example](../examples/policyreport/README.md)
+previews changes to owned reports for a declared set of controls. It requires
+complete cluster-wide coverage of those controls and does not modify the cluster.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
@@ -1425,10 +1496,12 @@ file's own syntax. A JSON manifest that the editor cannot edit in place, such
 as one containing `\/`, is re-encoded instead, at the indentation it already
 used, so the formatting of lines no fix touches can change.
 
-A manifest that wraps several resources in one document, `kind: List` being the
-usual case, is left alone in either format: the fix paths would resolve against
-the wrapper rather than the resources they belong to. Multi-document YAML is
-fixed normally, each document there being a resource in its own right.
+A manifest that wraps several resources in one document, such as a `kind: List`,
+is left alone in either format: the fix paths would resolve against the wrapper
+rather than the resources they belong to. The same goes for fixes of the objects
+that a `ClusterServiceVersion` installs, while fixes of the
+`ClusterServiceVersion` itself are applied. Multi-document YAML is fixed
+normally, each document there being a resource in its own right.
 
 Before writing a file or a fixed copy, Kubescape checks that the scanned
 resource still has the same API version, kind, namespace and name at the
@@ -2536,6 +2609,30 @@ kubescape list <type> [flags]
 | `--format <format>` | Output format: `pretty-print`, `json`, `yaml`, `csv` | `pretty-print` |
 | `--framework <name>` | Only applies to `controls`. List the controls that belong to this framework (case-insensitive) | - |
 | `--search <text>` | Only applies to `controls`. Case-insensitive match against control ID, name or framework | - |
+| `--use-artifacts-from <dir>` | Read the local policy inventory. Applies to `frameworks` and `controls` | - |
+
+### Offline policy listing
+
+Download the bundle on a connected machine with `kubescape download artifacts --output ./artifacts`.
+Copy the directory to the offline machine and run:
+
+```bash
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts --framework NSA
+kubescape list controls --use-artifacts-from ./artifacts --search container --format json
+kubescape scan --use-artifacts-from ./artifacts
+```
+
+Listing reads the selected directory only. Use `--format` as usual and combine
+`--framework` and `--search` for controls. The framework filter uses the local
+catalog. `--account`, `--access-key`, and `--server` are incompatible with offline listing.
+
+An unreadable directory, a file passed as the directory, or a directory with no
+usable policies for the target returns an error. Listing skips unrelated and
+invalid files in a mixed directory. A valid catalog with no matches returns an
+empty result. Standalone control files are included in `list controls`, and
+the synthetic `AllControls` descriptor does not add a framework association.
 
 ### Control configuration
 

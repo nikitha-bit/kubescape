@@ -2370,22 +2370,73 @@ func cutUTF8BOM(content string) (bom, rest string) {
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
 // untouched text stays byte for byte. A JSON manifest stays JSON: a field an
-// edit adds is written as JSON, and when the edit still isn't JSON the
-// document is re-encoded as JSON instead.
+// edit adds is written as JSON, and the document is re-encoded when the edit
+// still isn't JSON or the editor cannot read it, as with the \/ escape that YAML
+// rejects. An edit the editor refuses, or a canceled one, is an error.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	}
 	bom, content := cutUTF8BOM(content)
 	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if err == nil && !json.Valid([]byte(patched)) {
-		patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+	unreadable := errors.Is(err, errUnreadableYAML)
+	if unreadable {
+		// The evaluator pads a list up to an index that is not there, so the
+		// editor's refusals are asked for first, on a copy it can read.
+		err = checkJSONFixes(ctx, content, fixes)
+	}
+	if (unreadable && err == nil) || (err == nil && !json.Valid([]byte(patched))) {
+		// The JSON evaluator does not watch the context.
+		if err = ctx.Err(); err == nil {
+			patched, err = evaluateJSONFix(ctx, content, strings.Join(expressions, " | "), fixes)
+		}
+		// It may have been canceled while the evaluator ran.
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
 	if err != nil {
-		return patched, expressions, err
+		return "", expressions, err
 	}
 	return bom + patched, expressions, nil
 }
+
+// checkJSONFixes reports whether the in-place editor refuses fixes on the
+// manifest content describes. It edits a copy written without the escapes YAML
+// rejects, and discards the result.
+func checkJSONFixes(ctx context.Context, content string, fixes []ResourceFixInfo) error {
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.UseNumber()
+	var manifest any
+	if err := decoder.Decode(&manifest); err != nil {
+		return fmt.Errorf("cannot decode file as JSON: %w", err)
+	}
+	var readable strings.Builder
+	encoder := json.NewEncoder(&readable)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(manifest); err != nil {
+		return fmt.Errorf("cannot encode file as JSON: %w", err)
+	}
+	_, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, escapeForYAML(readable.String()), fixes)
+	return err
+}
+
+// escapeForYAML escapes the characters JSON allows raw in a string and the YAML
+// decoder does not. JSON text has them nowhere else.
+func escapeForYAML(jsonText string) string {
+	var escaped strings.Builder
+	for _, r := range jsonText {
+		if (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.String()
+}
+
+// evaluateJSONFix is replaced by a test to cancel while it runs.
+var evaluateJSONFix = applyFixToJSONContent
 
 // plannedFix is one planned YAML edit's location and the value it writes
 // there, kept together so a caller can tell not just that a planned edit
@@ -2864,7 +2915,34 @@ func normalizeFixPath(fixPath string) (string, bool) {
 	if !safeFixPath.MatchString(fixPath) {
 		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
 	}
+	fixPath = normalizeNumericFixKeys(fixPath)
 	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// numericFixKeyToken matches numeric brackets and quoted path tokens.
+// Matching quoted tokens separately prevents rewriting bracket-like text
+// inside an already quoted key.
+var numericFixKeyToken = regexp.MustCompile(`\[(?:[0-9]+|'[0-9]+'|"[0-9]+")\]|"[^"\\]*"|'[^'\\]*'`)
+
+// normalizeNumericFixKeys converts explicitly quoted numeric map keys,
+// and legacy unquoted digit brackets that cannot fit in int, to quoted
+// path keys. In-range unquoted indices retain their list semantics.
+func normalizeNumericFixKeys(path string) string {
+	return numericFixKeyToken.ReplaceAllStringFunc(path, func(token string) string {
+		if token[0] != '[' {
+			return token
+		}
+
+		key := token[1 : len(token)-1]
+
+		if key[0] == '\'' || key[0] == '"' {
+			key = key[1 : len(key)-1]
+		} else if _, err := strconv.Atoi(key); err == nil {
+			return token
+		}
+
+		return `."` + key + `"`
+	})
 }
 
 // needlesslyQuotedKey matches a quoted key that the path grammar also takes
